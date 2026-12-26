@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +52,23 @@ def _make_search_response(results: list) -> MagicMock:
 
 def _make_fetch_response(results: list) -> MagicMock:
     return _make_response({"results": results})
+
+
+def _search_offline(monkeypatch: pytest.MonkeyPatch, response: httpx.Response | httpx.RequestError, **args: object) -> tuple[ToolMessage, list[httpx.Request]]:
+    from deerflow.community.sofya import tools
+
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if isinstance(response, httpx.RequestError):
+            raise response
+        return response
+
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+    call = ToolCall(type="tool_call", name="web_search", id="sofya-search-1", args={"query": "test", **args})
+    return tools.web_search_tool.invoke(call), requests
 
 
 class TestGetApiKey:
@@ -188,6 +206,58 @@ class TestWebSearchTool:
         assert mock_post.call_args.kwargs["json"]["query"] == "python tutorial"
         assert mock_post.call_args.kwargs["json"]["search_depth"] == "basic"
         assert "freshness" not in mock_post.call_args.kwargs["json"]
+
+    def test_filters_raw_urls_before_result_limit(self, mock_config_with_key, monkeypatch):
+        mock_config_with_key.return_value.get_tool_config.return_value.model_extra.update(
+            include_domains=["Example.COM.", "paper.localhost"],
+            exclude_domains=["ads.example.com"],
+            contents_max_characters=4,
+        )
+        results = [
+            {"title": "Outside", "url": "https://notexample.com/", "content": "Outside body"},
+            {"title": "Ad", "url": "https://cdn.ads.example.com/", "content": "Ad body"},
+            {"title": "Padded", "url": " https://example.com/", "content": "Padded body"},
+            None,
+            {"title": "Docs", "url": "https://docs.example.com/", "content": "Page text"},
+            {"title": "Home", "url": "https://example.com/", "description": "Home snippet"},
+            {"title": "Screened", "url": "https://paper.localhost/", "content": "Text"},
+            {"title": "Over limit", "url": "https://example.com/extra"},
+        ]
+
+        message, requests = _search_offline(monkeypatch, httpx.Response(200, json={"results": results}), max_results=3, time_range="week")
+
+        assert [json.loads(request.content) for request in requests] == [{"query": "test", "max_results": 3, "search_depth": "basic", "freshness": "week"}]
+        assert message.artifact is None
+        assert json.loads(message.content) == {
+            "query": "test",
+            "total_results": 3,
+            "results": [
+                {"title": "Docs", "url": "https://docs.example.com/", "content": "Page"},
+                {"title": "Home", "url": "https://example.com/", "content": "Home"},
+                {"title": "Screened", "url": "", "content": "Text"},
+            ],
+        }
+
+    @pytest.mark.parametrize("results", [[], [{"title": "Ad", "url": "https://ads.example.com/", "content": "Ad body"}]], ids=["empty", "excluded"])
+    def test_filtered_search_can_return_zero_results(self, mock_config_with_key, monkeypatch, results):
+        mock_config_with_key.return_value.get_tool_config.return_value.model_extra["exclude_domains"] = ["example.com"]
+        message, requests = _search_offline(monkeypatch, httpx.Response(200, json={"results": results}))
+
+        assert len(requests) == 1
+        assert message.artifact is None
+        assert json.loads(message.content) == {"query": "test", "total_results": 0, "results": []}
+
+    @pytest.mark.parametrize(("field", "value"), [("include_domains", ["https://example.com"]), ("exclude_domains", None)])
+    def test_invalid_domain_filter_skips_request(self, mock_config_with_key, monkeypatch, field, value):
+        mock_config_with_key.return_value.get_tool_config.return_value.model_extra[field] = value
+        message, requests = _search_offline(monkeypatch, httpx.Response(503))
+
+        assert requests == []
+        assert message.artifact is None
+        parsed = json.loads(message.content)
+        assert parsed["query"] == "test"
+        assert field in parsed["error"]
+        assert "example.com" not in parsed["error"]
 
     def test_falls_back_to_description_when_content_is_empty(self, mock_config_with_key):
         results = [{"title": "Result", "url": "https://example.com", "content": "", "description": "Snippet"}]
@@ -485,22 +555,13 @@ class TestWebSearchTool:
         ("status_code", "category"),
         [(401, "auth"), (403, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")],
     )
-    def test_http_errors_report_status_in_artifact_and_classify(self, mock_config_with_key, status_code, category):
-        from langchain_core.messages import ToolCall, ToolMessage
-
+    def test_http_errors_report_status_in_artifact_and_classify(self, mock_config_with_key, monkeypatch, status_code, category):
         from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
-        from deerflow.community.sofya.tools import web_search_tool
 
-        request = httpx.Request("POST", "https://sofya.co/v1/search")
-        response = httpx.Response(status_code, text="private provider body", request=request)
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError("error", request=request, response=response)
-        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-1", args={"query": "test"})
+        mock_config_with_key.return_value.get_tool_config.return_value.model_extra["include_domains"] = ["example.com"]
+        message, requests = _search_offline(monkeypatch, httpx.Response(status_code, text="private provider body"))
 
-        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-            message = web_search_tool.invoke(call)
-
+        assert len(requests) == 1
         assert isinstance(message, ToolMessage)
         assert message.tool_call_id == "sofya-search-1"
         assert message.content == json.dumps({"error": f"Sofya API error: HTTP {status_code}", "query": "test"})
@@ -509,40 +570,25 @@ class TestWebSearchTool:
         meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
         assert (meta["status"], meta["error_type"]) == ("error", category)
 
-    def test_successful_search_has_no_status_artifact(self, mock_config_with_key):
-        from langchain_core.messages import ToolCall
-
-        from deerflow.community.sofya.tools import web_search_tool
-
-        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-ok", args={"query": "test"})
-        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_search_response([{"title": "Result", "url": "https://example.com", "content": "Body"}])
-            message = web_search_tool.invoke(call)
-
+    @pytest.mark.parametrize("settings", [{}, {"include_domains": [], "exclude_domains": []}], ids=["omitted", "empty"])
+    def test_successful_search_has_no_status_artifact(self, mock_config_with_key, monkeypatch, settings):
+        mock_config_with_key.return_value.get_tool_config.return_value.model_extra.update(settings)
+        rows = [{"title": "Result", "url": "https://example.com", "content": "Body"}, {"title": "Local", "url": "http://localhost", "content": "Text"}]
+        message, _ = _search_offline(monkeypatch, httpx.Response(200, json={"results": rows}))
         assert message.artifact is None
-        assert json.loads(message.content)["total_results"] == 1
+        assert json.loads(message.content) == {"query": "test", "total_results": 2, "results": [rows[0], {**rows[1], "url": ""}]}
 
-    def test_non_http_search_failures_have_no_status_artifact(self, mock_config_with_key):
-        from langchain_core.messages import ToolCall
-
-        from deerflow.community.sofya.tools import web_search_tool
-
-        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-fail", args={"query": "test"})
-        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_search_response("nope")
-            malformed = web_search_tool.invoke(call)
+    def test_non_http_search_failures_have_no_status_artifact(self, mock_config_with_key, monkeypatch):
+        mock_config_with_key.return_value.get_tool_config.return_value.model_extra["include_domains"] = ["example.com"]
+        malformed, _ = _search_offline(monkeypatch, httpx.Response(200, json={"results": [None]}))
         assert malformed.artifact is None
         assert json.loads(malformed.content)["error"] == "Sofya returned an unexpected response format"
 
-        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.side_effect = httpx.ConnectError("boom")
-            network = web_search_tool.invoke(call)
+        network, _ = _search_offline(monkeypatch, httpx.ConnectError("boom"))
         assert network.artifact is None
         assert json.loads(network.content)["error"] == "boom"
 
     def test_missing_key_has_no_status_artifact(self, mock_config_no_key):
-        from langchain_core.messages import ToolCall
-
         from deerflow.community.sofya.tools import web_search_tool
 
         call = ToolCall(type="tool_call", name="web_search", id="sofya-search-key", args={"query": "test"})

@@ -1608,6 +1608,37 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### Sofya source filters
+
+Set `SOFYA_API_KEY` and configure the `web_search` entry in `config.yaml`.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.sofya.tools:web_search_tool
+    max_results: 5
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each list accepts up to 10 domains before deduplication and follows the
+[DuckDuckGo domain rules](#duckduckgo-source-filters). Omit a list or use
+`[]` to disable it. Invalid domains and non-list values, including `null`,
+return a configuration error before any request.
+
+DeerFlow checks the host of each original result URL locally. A domain matches
+itself and its subdomains. Exclusion wins, so the example keeps
+`docs.example.com` and drops `ads.example.com` and its subdomains. Dropping a
+result removes its title, URL and page content or snippet from the tool output.
+These settings do not restrict which pages Sofya retrieves or affect `web_fetch`.
+
+The request still asks for `max_results`. DeerFlow preserves the order of
+matching rows, applies the same limit locally and makes no refill requests.
+With either list active, an empty search or one with no matching rows returns
+`total_results: 0` and `results: []`. With both lists disabled, an empty search
+still returns `No results found`. Malformed responses remain errors.
+
 #### Serper source filters
 
 ```yaml
